@@ -11,7 +11,7 @@ import logging
 import threading
 from collections.abc import Callable
 from typing import Any, Literal
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
@@ -247,3 +247,46 @@ def test_extractor_runs_redelivered_action_once(register: Callable[[TestExtracto
     _flush(worker)
 
     assert worker._tracked_actions == {}
+
+
+def test_acknowledging_an_older_outcome_does_not_release_a_newer_one() -> None:
+    worker = _make_worker()
+    older = ActionUpdate(external_id="act-1", status=ActionStatus.failed)
+    newer = ActionUpdate(external_id="act-1", status=ActionStatus.succeeded)
+    worker.queue_action_update(older)
+    worker.queue_action_update(newer)
+
+    # An equal-but-not-identical update (e.g. a deserialized copy) must not release it either.
+    worker._release_acknowledged_actions([older, newer.model_copy()])
+
+    assert worker._tracked_actions == {"act-1": newer}
+
+    worker._release_acknowledged_actions([newer])
+
+    assert worker._tracked_actions == {}
+
+
+def test_dispatcher_thread_start_failure_releases_claims_so_redelivery_retries() -> None:
+    worker = _make_worker()
+    dispatched = _record_dispatches(worker)
+    # act-2 is running; its cancel_pending delivery was never claimed and must not release the running claim.
+    _deliver(worker, "act-2")
+    dispatched.clear()
+
+    with patch("cognite.extractorutils.unstable.core.checkin_worker.Thread") as thread_cls:
+        thread_cls.return_value.start.side_effect = RuntimeError("can't start new thread")
+        worker._handle_checkin_response(
+            {
+                "externalId": _INTEGRATION,
+                "pendingActions": [
+                    {"externalId": "act-1", "actionName": "work", "status": "pending"},
+                    {"externalId": "act-2", "actionName": "work", "status": "cancel_pending"},
+                ],
+            }
+        )
+
+    assert worker._tracked_actions == {"act-2": None}
+
+    _deliver(worker, "act-1")
+
+    assert dispatched == [["act-1"]]

@@ -328,12 +328,17 @@ class CheckinWorker:
             # that was just released. It also makes overlapping dispatches safe.
             actions = self._claim_actions(checkin_response.pending_actions)
             if actions:
-                Thread(
-                    target=_safe_dispatch,
-                    args=(dispatcher, actions, self._logger),
-                    name="ActionDispatcher",
-                    daemon=True,
-                ).start()
+                try:
+                    Thread(
+                        target=_safe_dispatch,
+                        args=(dispatcher, actions, self._logger),
+                        name="ActionDispatcher",
+                        daemon=True,
+                    ).start()
+                except Exception:
+                    # Nothing was dispatched, so release the claims: the next re-delivery gets a chance to run them.
+                    self._logger.exception("Failed to start the action dispatcher thread")
+                    self._release_unstarted_actions(actions)
 
     def _claim_actions(self, actions: list[Action]) -> list[Action]:
         """
@@ -371,6 +376,16 @@ class CheckinWorker:
                         else f"its outcome '{outcome.status.value}' is awaiting acknowledgement",
                     )
         return to_dispatch
+
+    def _release_unstarted_actions(self, actions: list[Action]) -> None:
+        with self._lock:
+            for action in actions:
+                # cancel_pending deliveries were never claimed: their entry, if any, belongs to the action's own run.
+                if (
+                    action.status != ActionStatus.cancel_pending
+                    and self._tracked_actions.get(action.external_id) is None
+                ):
+                    self._tracked_actions.pop(action.external_id, None)
 
     def _release_acknowledged_actions(self, action_updates: list[ActionUpdate]) -> None:
         with self._lock:
