@@ -534,6 +534,33 @@ def test_handle_actions_multiple_actions_run_concurrently() -> None:
     release.set()
 
 
+@pytest.mark.parametrize(
+    "status,expect_failed_update",
+    [
+        # The check-in worker no longer re-delivers a claimed action, so it must not be left pending.
+        pytest.param(ActionStatus.pending, True, id="claimed-execution-reports-failed"),
+        # A cancel delivery is not claimed and comes back at the next check-in; failing it would end a running action.
+        pytest.param(ActionStatus.cancel_pending, False, id="cancel-is-retried"),
+    ],
+)
+def test_handle_actions_thread_start_failure_does_not_strand_action(
+    status: ActionStatus, expect_failed_update: bool
+) -> None:
+    extractor = _make_extractor()
+
+    with patch("cognite.extractorutils.unstable.core.base.Thread") as thread_cls:
+        thread_cls.return_value.start.side_effect = [RuntimeError("can't start new thread"), None]
+        extractor._handle_actions([_make_action("act-1", "work", status), _make_action("act-2", "work")])
+
+    assert thread_cls.return_value.start.call_count == 2, "a failed start must not prevent the remaining actions"
+    updates = _queued_updates(extractor)
+    if expect_failed_update:
+        assert [(u.external_id, u.status) for u in updates] == [("act-1", ActionStatus.failed)]
+        assert "can't start new thread" in (updates[0].result_message or "")
+    else:
+        assert updates == []
+
+
 def test_start_registers_handle_actions_as_dispatcher() -> None:
     extractor = _make_extractor()
     with extractor:
