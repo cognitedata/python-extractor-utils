@@ -626,12 +626,26 @@ class Extractor(Generic[ConfigType], CogniteLogger):
 
     def _handle_actions(self, actions: list[Action]) -> None:
         for action in actions:
-            Thread(
-                target=self._dispatch_single_action,
-                args=(action,),
-                name=f"Action-{action.external_id}",
-                daemon=True,
-            ).start()
+            try:
+                Thread(
+                    target=self._dispatch_single_action,
+                    args=(action,),
+                    name=f"Action-{action.external_id}",
+                    daemon=True,
+                ).start()
+            except Exception as e:
+                self._logger.exception("Failed to start a thread for action '%s'", action.external_id)
+                # The check-in worker drops re-deliveries of a claimed action until its outcome is acknowledged, so
+                # report the failure instead of leaving the action pending. A cancel_pending delivery is not claimed
+                # and is retried at the next check-in.
+                if action.status != ActionStatus.cancel_pending:
+                    self._checkin_worker.queue_action_update(
+                        ActionUpdate(
+                            external_id=action.external_id,
+                            status=ActionStatus.failed,
+                            result_message=truncate_message(f"Failed to start action: {e}"),
+                        )
+                    )
 
     def _dispatch_single_action(self, action: Action) -> None:
         if action.status == ActionStatus.cancel_pending:

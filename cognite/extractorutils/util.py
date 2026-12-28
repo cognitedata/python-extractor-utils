@@ -646,7 +646,7 @@ def iterable_to_stream(
 
     class ChunkIteratorStream(io.RawIOBase):
         def __init__(self) -> None:
-            self.last_chunk = None
+            self.last_chunk: bytes | None = None
             self.loaded_bytes = 0
             self.file_size_bytes = file_size_bytes
 
@@ -665,7 +665,7 @@ def iterable_to_stream(
                 ln = len(buffer)
                 chunk = self.last_chunk or next(iterator)  # type: ignore
                 output, self.last_chunk = chunk[:ln], chunk[ln:]
-                if len(self.last_chunk) == 0:  # type: ignore
+                if len(self.last_chunk) == 0:
                     self.last_chunk = None
                 buffer[: len(output)] = output
                 self.loaded_bytes += len(output)

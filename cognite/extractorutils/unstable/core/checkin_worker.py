@@ -28,6 +28,7 @@ from cognite.extractorutils.threading import CancellationToken
 from cognite.extractorutils.unstable.configuration.models import ConfigRevision
 from cognite.extractorutils.unstable.core._dto import (
     Action,
+    ActionStatus,
     ActionUpdate,
     CheckinRequest,
     CheckinResponse,
@@ -46,6 +47,9 @@ DEFAULT_SLEEP_INTERVAL = STARTUP_BACKOFF_SECONDS = 30.0
 MAX_ERRORS_PER_CHECKIN = MAX_TASK_UPDATES_PER_CHECKIN = 1000
 MAX_ACTION_UPDATES_PER_CHECKIN = 100
 rng = SystemRandom()
+
+# Once one of these is accepted, the Integrations API stops returning the action and ignores further updates for it.
+_TERMINAL_ACTION_STATUSES = frozenset({ActionStatus.succeeded, ActionStatus.failed, ActionStatus.canceled})
 
 # Errors that mean "could not reach CDF right now" rather than "the request or credentials are wrong". The Cognite SDK
 # only wraps some of these (e.g. connection errors from API calls, OAuth2Error from token refresh), so raw
@@ -118,6 +122,12 @@ class CheckinWorker:
         self._errors: dict[str, Error] = {}
         self._task_updates: list[TaskUpdate] = []
         self._action_updates: list[ActionUpdate] = []
+        # The Integrations API returns an action in every response until it accepts an update moving it out of
+        # `pending`, so an action can be re-delivered while it runs, or after it finished but before its terminal
+        # update was accepted (held back by batching or a failed check-in). Keyed by Action.external_id: None while
+        # the action runs, its terminal update once it finished. An entry is released when that update is
+        # acknowledged, and re-deliveries until then are not dispatched again.
+        self._tracked_actions: dict[str, ActionUpdate | None] = {}
         self._action_dispatcher: Callable[[list[Action]], None] | None = None
         self._lock = RLock()
         self._flush_lock = RLock()
@@ -167,7 +177,13 @@ class CheckinWorker:
             self._has_reported_startup = False
 
     def set_action_dispatcher(self, dispatcher: Callable[[list[Action]], None]) -> None:
-        """Register the callback invoked on a daemon thread when the server returns pending_actions."""
+        """
+        Register the callback invoked on a daemon thread when the server returns pending_actions.
+
+        Re-deliveries of actions that are still running, or whose terminal update has not been acknowledged yet, are
+        not passed to the dispatcher. Every action it receives that is not ``cancel_pending`` must eventually get a
+        terminal update through ``queue_action_update``: until then, re-deliveries of it are dropped.
+        """
         # No lock: GIL makes a single reference store atomic; _handle_checkin_response snapshots it locally.
         self._action_dispatcher = dispatcher
 
@@ -182,6 +198,8 @@ class CheckinWorker:
         """
         with self._lock:
             self._action_updates.append(update)
+            if update.status in _TERMINAL_ACTION_STATUSES:
+                self._tracked_actions[update.external_id] = update
 
     def set_on_revision_change_handler(self, on_revision_change: Callable[[int], None]) -> None:
         """
@@ -305,13 +323,76 @@ class CheckinWorker:
 
         dispatcher = self._action_dispatcher
         if checkin_response.pending_actions and dispatcher is not None:
-            # Overlapping dispatches are intentional: interval >> dispatch time, and IDs are server-assigned.
-            Thread(
-                target=_safe_dispatch,
-                args=(dispatcher, checkin_response.pending_actions, self._logger),
-                name="ActionDispatcher",
-                daemon=True,
-            ).start()
+            # Claiming here, on the check-in thread, rather than in the dispatcher thread orders every claim before
+            # the acknowledgement of any later check-in, so a dispatch that starts late can never claim an action
+            # that was just released. It also makes overlapping dispatches safe.
+            actions = self._claim_actions(checkin_response.pending_actions)
+            if actions:
+                try:
+                    Thread(
+                        target=_safe_dispatch,
+                        args=(dispatcher, actions, self._logger),
+                        name="ActionDispatcher",
+                        daemon=True,
+                    ).start()
+                except Exception:
+                    # Nothing was dispatched, so release the claims: the next re-delivery gets a chance to run them.
+                    self._logger.exception("Failed to start the action dispatcher thread")
+                    self._release_unstarted_actions(actions)
+
+    def _claim_actions(self, actions: list[Action]) -> list[Action]:
+        """
+        Claim the delivered actions that should be dispatched, dropping re-deliveries of tracked ones.
+
+        A ``cancel_pending`` delivery is not an execution request: it is forwarded unless the action already finished,
+        so the dispatcher can cancel the running invocation, or confirm the cancellation of one it never ran. A
+        finished action's queued outcome is reported instead, which the Integrations API accepts in place of
+        ``canceled``.
+
+        Claims are kept if the dispatcher fails, since an action that may have started must not run again. One that
+        never started stays pending until it is canceled, which is forwarded and confirmed.
+        """
+        to_dispatch: list[Action] = []
+        with self._lock:
+            for action in actions:
+                is_tracked = action.external_id in self._tracked_actions
+                outcome = self._tracked_actions.get(action.external_id)
+                if action.status == ActionStatus.cancel_pending:
+                    should_dispatch = outcome is None
+                else:
+                    should_dispatch = not is_tracked
+                    if should_dispatch:
+                        self._tracked_actions[action.external_id] = None
+
+                if should_dispatch:
+                    to_dispatch.append(action)
+                else:
+                    self._logger.debug(
+                        "Ignoring re-delivered action '%s' (%s): %s.",
+                        action.external_id,
+                        action.status.value,
+                        "it is still running"
+                        if outcome is None
+                        else f"its outcome '{outcome.status.value}' is awaiting acknowledgement",
+                    )
+        return to_dispatch
+
+    def _release_unstarted_actions(self, actions: list[Action]) -> None:
+        with self._lock:
+            for action in actions:
+                # cancel_pending deliveries were never claimed: their entry, if any, belongs to the action's own run.
+                if (
+                    action.status != ActionStatus.cancel_pending
+                    and self._tracked_actions.get(action.external_id) is None
+                ):
+                    self._tracked_actions.pop(action.external_id, None)
+
+    def _release_acknowledged_actions(self, action_updates: list[ActionUpdate]) -> None:
+        with self._lock:
+            for update in action_updates:
+                # Identity check: a newer outcome recorded for the same action must stay until it is acknowledged too.
+                if self._tracked_actions.get(update.external_id) is update:
+                    del self._tracked_actions[update.external_id]
 
     def flush(self, cancellation_token: CancellationToken) -> None:
         """
@@ -449,6 +530,8 @@ class CheckinWorker:
 
         if should_requeue:
             self._requeue_checkin(errors, checkin_request.task_events, action_updates)
+        else:
+            self._release_acknowledged_actions(action_updates)
 
     def report_error(self, error: Error) -> None:
         """
